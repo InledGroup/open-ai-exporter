@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message, Role } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 export class GeminiAdapter implements IAAdapter {
   // Selectores de Google Gemini
@@ -20,7 +21,7 @@ export class GeminiAdapter implements IAAdapter {
       const role: Role = tagName === 'user-query' ? 'user' : 'assistant';
 
       // Clonamos para limpiar sin afectar a la UI original
-      const clone = el.cloneNode(true) as HTMLElement;
+      const clone = cloneWithShadowDom(el);
 
       // El proceso de pensamiento no forma parte de la respuesta
       clone.querySelectorAll('model-thoughts, .model-thoughts, .thinking, .thoughts, thinking-overlay').forEach(th => th.remove());
@@ -39,6 +40,26 @@ export class GeminiAdapter implements IAAdapter {
           original.getAttribute('data-lazy-src') ||
           original.getAttribute('src');
         if (realSrc) img.setAttribute('src', realSrc);
+      });
+
+      // Capturar gráficos canvas generados
+      const originalCanvases = Array.from(el.querySelectorAll('canvas'));
+      const clonedCanvases = Array.from(clone.querySelectorAll('canvas'));
+      clonedCanvases.forEach((canvas, canvasIndex) => {
+        const original = originalCanvases[canvasIndex];
+        if (!original) return;
+        try {
+          const dataUrl = original.toDataURL('image/png');
+          if (dataUrl && dataUrl.length > 50) {
+            const img = document.createElement('img');
+            img.setAttribute('src', dataUrl);
+            img.setAttribute('alt', original.getAttribute('aria-label') || 'Canvas Visualization');
+            img.className = 'rendered-canvas';
+            canvas.replaceWith(img);
+          }
+        } catch {
+          // ignore
+        }
       });
 
       // Gemini ha cambiado varias veces los contenedores internos. Clonar el

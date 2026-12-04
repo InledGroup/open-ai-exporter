@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message, Role } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 export class ClaudeAdapter implements IAAdapter {
   private readonly CHECKBOX_CLASS = 'ai-exporter-checkbox';
@@ -60,7 +61,7 @@ export class ClaudeAdapter implements IAAdapter {
 
     elements.forEach((el, index) => {
       const role = this.getRole(el);
-      const clone = this.getContentElement(el).cloneNode(true) as HTMLElement;
+      const clone = cloneWithShadowDom(this.getContentElement(el));
 
       clone.querySelectorAll(
         `[data-sheet-kind], [data-cds="TurnStatus"], [role="toolbar"], ` +

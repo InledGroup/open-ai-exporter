@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message, Role } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 /**
  * NotebookLM expone cada turno como `chat-message`. Dentro hay un
@@ -82,7 +83,7 @@ export class NotebookLMAdapter implements IAAdapter {
       // Clonar el propio mensaje, nunca su padre: el padre suele envolver el
       // turno completo y mezclaría la pregunta del usuario con la respuesta.
       const contentEl = (el.querySelector('.message-text-content, .from-user-container, .to-user-container, .message-text, .response-content-markdown, .markdown, .prose') as HTMLElement) || el;
-      const clone = contentEl.cloneNode(true) as HTMLElement;
+      const clone = cloneWithShadowDom(contentEl);
 
       clone.querySelectorAll(`button, .sr-only, svg, .thinking-chain, .${this.CHECKBOX_CLASS}`)
         .forEach(node => node.remove());

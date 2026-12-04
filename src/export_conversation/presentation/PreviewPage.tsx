@@ -18,6 +18,9 @@ import {
   Square,
   ClipboardCheck,
   ClipboardList,
+  ClipboardCopy,
+  Check,
+  Image,
   FileJson,
   FileType,
   FileCode,
@@ -25,6 +28,7 @@ import {
   Menu,
   AlignLeft,
 } from "lucide-preact";
+import { SupportModal } from "../../core/presentation/SupportModal";
 
 export function PreviewPage() {
   const [data, setData] = useState<{
@@ -35,7 +39,10 @@ export function PreviewPage() {
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const [openExportMenu, setOpenExportMenu] = useState<"word" | "pdf" | null>(null);
+  const [openExportMenu, setOpenExportMenu] = useState<"word" | "pdf" | "clipboard" | null>(null);
+  const [hideWatermark, setHideWatermark] = useState(false);
+  const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
 
   // New customization state
   const [fontSize, setFontSize] = useState(15);
@@ -164,6 +171,7 @@ export function PreviewPage() {
     if (pdfContent) {
       pdfContent.classList.add("exporting-pdf");
       pdfContent.classList.toggle("pdf-flat", style === "flat");
+      pdfContent.classList.toggle("hide-watermark", hideWatermark);
     }
 
     // Wait a bit for the UI to update
@@ -176,6 +184,7 @@ export function PreviewPage() {
         setStatus("done");
         setIsSelectionMode(wasSelectionMode);
         setTimeout(() => setStatus("idle"), 3000);
+        setIsSupportModalOpen(true);
       } catch (err) {
         console.error(err);
         setStatus("idle");
@@ -186,7 +195,11 @@ export function PreviewPage() {
         if (pdfContent) {
           pdfContent.classList.remove("exporting-pdf");
           pdfContent.classList.remove("pdf-flat");
+          pdfContent.classList.remove("hide-watermark");
         }
+        // La ocultación es sólo para esta exportación: la próxima vuelve a
+        // mostrar la marca de agua salvo que se vuelva a pedir.
+        setHideWatermark(false);
       }
     }, 800);
   };
@@ -197,6 +210,7 @@ export function PreviewPage() {
     const messagesToExport = getMessagesToExport();
     const md = exportService.toMarkdown(messagesToExport, data.title);
     exportService.downloadFile(md, `${data.title}.md`, "text/markdown");
+    setIsSupportModalOpen(true);
   };
 
   const handleDownloadJSON = () => {
@@ -205,6 +219,7 @@ export function PreviewPage() {
     const messagesToExport = getMessagesToExport();
     const json = exportService.toJSON(messagesToExport);
     exportService.downloadFile(json, `${data.title}.json`, "application/json");
+    setIsSupportModalOpen(true);
   };
 
   const handleDownloadTXT = () => {
@@ -213,6 +228,7 @@ export function PreviewPage() {
     const messagesToExport = getMessagesToExport();
     const txt = exportService.toText(messagesToExport, data.title);
     exportService.downloadFile(txt, `${data.title}.txt`, "text/plain");
+    setIsSupportModalOpen(true);
   };
 
   const handleDownloadWord = async (style: WordStyle = "formatted") => {
@@ -229,10 +245,60 @@ export function PreviewPage() {
       );
       setStatus("done");
       setTimeout(() => setStatus("idle"), 3000);
+      setIsSupportModalOpen(true);
     } catch (err) {
       console.error(err);
       setStatus("idle");
       alert("Error generating Word document");
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (!data) return;
+    setIsMenuOpen(false);
+    const messagesToExport = getMessagesToExport();
+    const ok = await exportService.copyMarkdownToClipboard(messagesToExport, data.title);
+    if (ok) {
+      setCopyFeedback("¡Markdown copiado al portapapeles!");
+      setTimeout(() => setCopyFeedback(null), 2500);
+      setIsSupportModalOpen(true);
+    }
+  };
+
+  const handleCopyJSON = async () => {
+    if (!data) return;
+    setIsMenuOpen(false);
+    const messagesToExport = getMessagesToExport();
+    const ok = await exportService.copyJsonToClipboard(messagesToExport);
+    if (ok) {
+      setCopyFeedback("¡JSON copiado al portapapeles!");
+      setTimeout(() => setCopyFeedback(null), 2500);
+      setIsSupportModalOpen(true);
+    }
+  };
+
+  const handleCopyImage = async () => {
+    if (!data) return;
+    setStatus("generating");
+    setIsMenuOpen(false);
+    const wasSelectionMode = isSelectionMode;
+    setIsSelectionMode(false);
+
+    try {
+      const ok = await exportService.copyImageToClipboard("preview-content");
+      setIsSelectionMode(wasSelectionMode);
+      setStatus("done");
+      setTimeout(() => setStatus("idle"), 2000);
+      if (ok) {
+        setCopyFeedback("¡Imagen copiada al portapapeles!");
+        setTimeout(() => setCopyFeedback(null), 2500);
+        setIsSupportModalOpen(true);
+      }
+    } catch (err) {
+      console.error(err);
+      setIsSelectionMode(wasSelectionMode);
+      setStatus("idle");
+      alert("Error al copiar imagen");
     }
   };
 
@@ -396,6 +462,15 @@ export function PreviewPage() {
               {openExportMenu === "pdf" && (
                 <div className="export-dropdown-menu">
                   <button
+                    className={`export-dropdown-item watermark-toggle ${hideWatermark ? "active" : ""}`}
+                    onClick={() => setHideWatermark((value) => !value)}
+                  >
+                    {hideWatermark ? <CheckSquare size={15} /> : <Square size={15} />}
+                    <span>Ocultar marca de agua</span>
+                    <span className="free-badge">Gratis</span>
+                  </button>
+                  <div className="export-dropdown-divider" />
+                  <button
                     className="export-dropdown-item"
                     onClick={() => {
                       setOpenExportMenu(null);
@@ -431,6 +506,49 @@ export function PreviewPage() {
               <FileType size={18} />
               TXT
             </button>
+
+            {/* Menú de Copiar al portapapeles */}
+            <div className="export-dropdown-wrap">
+              <button
+                className="btn-primary btn-clipboard"
+                onClick={() => setOpenExportMenu(openExportMenu === "clipboard" ? null : "clipboard")}
+                title="Copiar al portapapeles"
+              >
+                <ClipboardCopy size={18} />
+                Copiar
+              </button>
+              {openExportMenu === "clipboard" && (
+                <div className="export-dropdown-menu">
+                  <button
+                    className="export-dropdown-item"
+                    onClick={() => {
+                      setOpenExportMenu(null);
+                      handleCopyMarkdown();
+                    }}
+                  >
+                    <FileCode size={15} /> Copiar Markdown
+                  </button>
+                  <button
+                    className="export-dropdown-item"
+                    onClick={() => {
+                      setOpenExportMenu(null);
+                      handleCopyJSON();
+                    }}
+                  >
+                    <FileJson size={15} /> Copiar JSON
+                  </button>
+                  <button
+                    className="export-dropdown-item"
+                    onClick={() => {
+                      setOpenExportMenu(null);
+                      handleCopyImage();
+                    }}
+                  >
+                    <Image size={15} /> Copiar Imagen (PNG)
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           <button onClick={() => window.close()} className="btn-close desktop-only">
@@ -499,10 +617,32 @@ export function PreviewPage() {
           })}
 
           <footer className="content-footer">
-            Exported with AI Exporter, by Inled Group
+            <img src="aiexporter.png" alt="AI Exporter" className="footer-logo" />
+            <span>Exported with AI Exporter</span>
+            <span className="footer-separator">·</span>
+            <a
+              href="https://inled.es"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Visitar inled.es"
+            >
+              inled.es
+            </a>
           </footer>
         </div>
       </main>
+
+      {copyFeedback && (
+        <div className="clipboard-toast">
+          <Check size={16} />
+          <span>{copyFeedback}</span>
+        </div>
+      )}
+
+      <SupportModal
+        isOpen={isSupportModalOpen}
+        onClose={() => setIsSupportModalOpen(false)}
+      />
 
       <style>{`
         :root {
@@ -928,6 +1068,45 @@ export function PreviewPage() {
           border-top-left-radius: 4px;
         }
 
+        /* Tipografía base para contenido nuevo o no reconocido. */
+        .content p {
+          margin: 0.6em 0;
+        }
+
+        .content h1, .content h2, .content h3,
+        .content h4, .content h5, .content h6 {
+          line-height: 1.3;
+          margin: 1em 0 0.45em;
+        }
+
+        .content ul, .content ol {
+          margin: 0.6em 0;
+          padding-left: 1.4em;
+        }
+
+        .content li {
+          margin: 0.25em 0;
+        }
+
+        .content blockquote {
+          margin: 0.8em 0;
+          padding: 0.4em 0 0.4em 1em;
+          border-left: 3px solid #d1d5db;
+          color: #4b5563;
+        }
+
+        .content hr {
+          border: 0;
+          border-top: 1px solid #e5e7eb;
+          margin: 1.2em 0;
+        }
+
+        .content a {
+          color: #2563eb;
+          text-decoration: underline;
+          text-underline-offset: 2px;
+        }
+
         .content img {
           display: block;
           max-width: 100%;
@@ -940,6 +1119,77 @@ export function PreviewPage() {
         .content picture {
           display: block;
           max-width: 100%;
+        }
+
+        /* Los shadow roots clonados se envuelven en un span para sustituir
+           los <slot>; no debe alterar el flujo del contenido. */
+        .content .export-shadow-slot {
+          display: contents;
+        }
+
+        /* Fallback para bloques que los adaptadores no reconocen: se muestran
+           con un estilo neutro en lugar de desaparecer. */
+        .content .export-fallback-block {
+          display: block;
+          margin: 14px 0;
+          padding: 12px 14px;
+          border: 1px solid #e5e7eb;
+          border-radius: 10px;
+          background: #fafafa;
+        }
+
+        .content .export-fallback-block > :first-child {
+          margin-top: 0;
+        }
+
+        .content .export-fallback-block > :last-child {
+          margin-bottom: 0;
+        }
+
+        .content .export-fallback-control {
+          display: inline-block;
+          margin: 2px 4px 2px 0;
+          padding: 2px 8px;
+          border: 1px solid #d1d5db;
+          border-radius: 6px;
+          background: #f9fafb;
+          color: #374151;
+        }
+
+        .content .export-media-fallback {
+          margin: 14px 0;
+          padding: 12px 14px;
+          border: 1px dashed #cbd5e1;
+          border-radius: 10px;
+          background: #f8fafc;
+        }
+
+        .content .rendered-canvas {
+          background: #ffffff;
+          border: 1px solid #e5e7eb;
+        }
+
+        /* Composiciones mosaico: ChatGPT/Gemini agrupan imágenes y pies de
+           foto en <figure>. Sin esto, los subtítulos se mezclaban con el texto. */
+        .content figure {
+          margin: 18px 0;
+          max-width: 100%;
+        }
+
+        .content figure img {
+          margin-bottom: 6px;
+        }
+
+        .content figcaption {
+          font-size: 0.85em;
+          line-height: 1.45;
+          color: #6b7280;
+          text-align: center;
+          margin-top: 4px;
+        }
+
+        .content figcaption p {
+          margin: 0;
         }
 
         /* html2pdf corta el lienzo por páginas; una imagen más alta que la
@@ -966,10 +1216,192 @@ export function PreviewPage() {
           display: block !important;
         }
 
+        /* Modern, clean table styles with borders and alternating rows */
         .content table {
+          width: 100%;
+          border-collapse: collapse;
+          margin: 18px 0;
+          font-size: 0.92em;
+          line-height: 1.5;
+          border: 1px solid #d1d5db;
+          border-radius: 8px;
+          overflow: hidden;
+          background-color: #ffffff;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+        }
+
+        .content thead {
+          background-color: #f8fafc;
+          border-bottom: 2px solid #cbd5e1;
+        }
+
+        .content th {
+          padding: 10px 14px;
+          font-weight: 600;
+          color: #1e293b;
+          text-align: left;
+          border: 1px solid #d1d5db;
+          background-color: #f8fafc;
+          letter-spacing: 0.01em;
+        }
+
+        .content td {
+          padding: 9px 14px;
+          color: #334155;
+          border: 1px solid #e5e7eb;
+          vertical-align: top;
+        }
+
+        .content tbody tr:nth-child(even) {
+          background-color: #f9fafb;
+        }
+
+        .content tbody tr:hover {
+          background-color: #f1f5f9;
+        }
+
+        .content th[align="center"],
+        .content td[align="center"] {
+          text-align: center;
+        }
+
+        .content th[align="right"],
+        .content td[align="right"] {
+          text-align: right;
+        }
+
+        .content th[align="left"],
+        .content td[align="left"] {
+          text-align: left;
+        }
+
+        /* PDF export table overrides */
+        .exporting-pdf .content table {
+          display: table !important;
+          width: 100% !important;
+          margin: 12px 0 !important;
+          page-break-inside: auto;
+          font-size: 8.5pt !important;
+          border: 1px solid #cbd5e1 !important;
+        }
+
+        .exporting-pdf .content tr {
+          page-break-inside: avoid !important;
+          page-break-after: auto;
+        }
+
+        .exporting-pdf .content th,
+        .exporting-pdf .content td {
+          padding: 6px 10px !important;
+          border: 1px solid #cbd5e1 !important;
+        }
+
+        .exporting-pdf .content th {
+          background-color: #f1f5f9 !important;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+
+        .exporting-pdf .content tbody tr:nth-child(even) {
+          background-color: #f8fafc !important;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+
+        /* Renderizado de gráficos interactivos, SVG y widgets */
+        .content svg {
+          max-width: 100%;
+          height: auto;
+          vertical-align: middle;
+        }
+
+        .content img.rendered-canvas {
+          max-width: 100%;
+          height: auto;
+          border-radius: 8px;
+          box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+          background: #ffffff;
+          margin: 12px 0;
           display: block;
-          overflow-x: auto;
-          white-space: nowrap;
+        }
+
+        .content details {
+          background: #f8fafc;
+          border: 1px solid #e2e8f0;
+          border-radius: 8px;
+          padding: 10px 14px;
+          margin: 12px 0;
+        }
+
+        .content summary {
+          font-weight: 600;
+          cursor: pointer;
+          color: #1e293b;
+          outline: none;
+        }
+
+        .content details[open] summary {
+          margin-bottom: 8px;
+          border-bottom: 1px solid #e2e8f0;
+          padding-bottom: 6px;
+        }
+
+        .content blockquote {
+          border-left: 4px solid var(--primary-color);
+          background: #f9fafb;
+          margin: 14px 0;
+          padding: 8px 16px;
+          color: #4b5563;
+          border-radius: 0 8px 8px 0;
+        }
+
+        .content code:not(pre code) {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 0.9em;
+          background: #f1f5f9;
+          color: #0f172a;
+          padding: 2px 6px;
+          border-radius: 4px;
+        }
+
+        .btn-clipboard {
+          background: #3b82f6 !important;
+          border-color: #3b82f6 !important;
+        }
+
+        .btn-clipboard:hover {
+          background: #2563eb !important;
+          border-color: #2563eb !important;
+        }
+
+        .clipboard-toast {
+          position: fixed;
+          bottom: 24px;
+          left: 50%;
+          transform: translateX(-50%);
+          background: #111827;
+          color: #ffffff;
+          padding: 10px 18px;
+          border-radius: 24px;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 14px;
+          font-weight: 500;
+          box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.25);
+          z-index: 10000;
+          animation: toastSlideUp 0.2s ease-out;
+        }
+
+        @keyframes toastSlideUp {
+          from {
+            opacity: 0;
+            transform: translate(-50%, 10px);
+          }
+          to {
+            opacity: 1;
+            transform: translate(-50%, 0);
+          }
         }
 
         @media (max-width: 768px) {
@@ -1069,17 +1501,79 @@ export function PreviewPage() {
           .with-selection {
             padding-left: 10px;
           }
+
+          .bubble .content {
+            overflow-x: auto;
+          }
         }
 
         /* Tables & Pre again for mobile */
         .content table {
-          font-size: 0.8em;
+          font-size: 0.85em;
         }
 
         .content-footer {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          flex-wrap: wrap;
           font-size: 11px;
+          color: #9ca3af;
           margin-top: 30px;
           padding: 20px 0;
+          border-top: 1px solid #f3f4f6;
+        }
+
+        .content-footer .footer-logo {
+          width: 16px;
+          height: 16px;
+          border-radius: 4px;
+          margin: 0;
+        }
+
+        .content-footer a {
+          color: #3ac200;
+          font-weight: 600;
+          text-decoration: underline;
+          text-underline-offset: 2px;
+        }
+
+        .content-footer a:hover {
+          color: #32a800;
+        }
+
+        .exporting-pdf .content-footer.hide-watermark,
+        .exporting-pdf .hide-watermark .content-footer,
+        .hide-watermark .content-footer {
+          display: none !important;
+        }
+
+        .watermark-toggle {
+          justify-content: flex-start;
+        }
+
+        .watermark-toggle.active {
+          color: #166534;
+          background: #f0fdf4;
+        }
+
+        .free-badge {
+          margin-left: auto;
+          padding: 2px 6px;
+          border-radius: 999px;
+          background: #dcfce7;
+          color: #166534;
+          font-size: 10px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.03em;
+        }
+
+        .export-dropdown-divider {
+          height: 1px;
+          margin: 4px 6px;
+          background: #f3f4f6;
         }
       `}</style>
     </div>

@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message, Role } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 export class ChatGPTAdapter implements IAAdapter {
   private readonly CHECKBOX_CLASS = 'ai-exporter-checkbox';
@@ -49,22 +50,111 @@ export class ChatGPTAdapter implements IAAdapter {
   }
 
   /**
-   * Devuelve el turno completo del mensaje. El bloque
-   * [data-content-search-unit-key] sólo contiene el texto; las imágenes
-   * adjuntas o generadas viven en otros hijos del mismo turno, así que hay
-   * que clonar el turno entero para no perderlas.
+   * Devuelve la unidad de contenido del mensaje, no el <article> completo:
+   * el artículo incluye la barra de acciones (copiar, editar, regenerar...),
+   * que no debe acabar en la exportación. El bloque
+   * [data-content-search-unit-key] contiene el texto y los adjuntos del
+   * mensaje; si no existe, se usan los contenedores de rol clásicos.
    */
   private getContentElement(el: HTMLElement): HTMLElement {
-    const article = el.closest('article');
-    if (article) return article as HTMLElement;
-
     const turn = el.closest(
-      '[data-testid^="conversation-turn"], [data-testid*="conversation-turn"], [data-turn]'
-    );
-    if (turn) return turn as HTMLElement;
+      '[data-testid^="conversation-turn"], [data-testid*="conversation-turn"], ' +
+      'article, [data-turn], [data-turn-key]'
+    ) as HTMLElement | null;
+    if (!turn) return (el.parentElement as HTMLElement) || el;
 
-    // Compatibilidad con el DOM anterior.
-    return (el.parentElement as HTMLElement) || el;
+    const role = this.getRole(el);
+    const candidates = [
+      `[data-content-search-unit-key$=":${role}"]`,
+      '[data-content-search-unit-key]',
+      `[data-message-author-role="${role}"]`,
+      '[data-message-author-role]',
+      role === 'assistant' ? '.markdown, .prose' : '',
+    ].filter(Boolean);
+
+    for (const selector of candidates) {
+      const content = turn.querySelector(selector) as HTMLElement | null;
+      if (content) return content;
+    }
+
+    return turn;
+  }
+
+  /**
+   * En el turno clonado quedan restos de la UI de ChatGPT (copiar, editar,
+   * iconos, tooltips y wrappers ocultos por hover). Se eliminan antes de
+   * pasar por el saneador para que no aparezcan como texto o botones.
+   */
+  private pruneUi(root: HTMLElement, role: Role): void {
+    const uiSelector = [
+      'button',
+      '[role="button"]',
+      '[role="toolbar"]',
+      '[role="menu"]',
+      '[role="menubar"]',
+      '[role="tablist"]',
+      '[role="tab"]',
+      '[role="tooltip"]',
+      '[data-testid*="copy"]',
+      '[data-testid*="turn-action"]',
+      '[data-testid*="action-button"]',
+      '[data-testid*="feedback"]',
+      '[data-testid*="share"]',
+      '[data-testid*="read-aloud"]',
+      '[data-testid*="speech"]',
+      '[data-testid*="voice"]',
+      '[aria-label*="copy" i]',
+      '[aria-label*="copiar" i]',
+      '[aria-label*="edit" i]',
+      '[aria-label*="editar" i]',
+      '[aria-label*="regenerate" i]',
+      '[aria-label*="regenerar" i]',
+      '[aria-label*="read aloud" i]',
+      '[aria-label*="leer en voz alta" i]',
+      '[aria-label*="share" i]',
+      '[aria-label*="compartir" i]',
+      '[aria-label*="good response" i]',
+      '[aria-label*="bad response" i]',
+      '[aria-label*="more" i]',
+      '[aria-label*="options" i]',
+      '[aria-label*="opciones" i]',
+      '.sr-only',
+      'h4[data-conversation-role]',
+      'svg',
+      'img[src*="favicon"], img[src*="avatar"], img[src*="profile"]',
+    ].join(',');
+
+    root.querySelectorAll(uiSelector).forEach((node) => node.remove());
+
+    // Etiquetas de acciones que a veces quedan como span/div sueltos.
+    const actionLabelRe = /^(copy|copiar|edit|editar|regenerate|regenerar|read aloud|leer en voz alta|share|compartir|good response|bad response|more|más|options|opciones)$/i;
+    root.querySelectorAll('span, div').forEach((node) => {
+      if (node.children.length > 0) return;
+      if (!actionLabelRe.test((node.textContent || '').trim())) return;
+      // Nunca borrar texto que esté dentro del mensaje real.
+      if (node.closest('.markdown, [data-user-message-bubble="true"]')) return;
+      if (!node.closest('[class*="toolbar"], [class*="action"], [class*="hover"], [class*="text-xs"], [class*="text-token"]')) return;
+      node.remove();
+    });
+
+    // Wrappers que quedan vacíos después de quitar botones/iconos (y que en
+    // el preview se veían como huecos enormes).
+    const wrappers = Array.from(root.querySelectorAll('div, span, section')).reverse();
+    for (const wrapper of wrappers) {
+      if (wrapper === root) continue;
+      if (wrapper.querySelector('img, pre, code, table, figure, video, audio, math, .katex, mjx-container')) continue;
+      if ((wrapper.textContent || '').trim()) continue;
+      wrapper.remove();
+    }
+
+    // No eliminar los adjuntos del usuario: sólo se descartan iconos/avatares.
+    if (role === 'user') {
+      root.querySelectorAll('img').forEach((img) => {
+        const src = img.getAttribute('src') || '';
+        const alt = img.getAttribute('alt') || '';
+        if (/avatar|profile|favicon|icon/i.test(`${src} ${alt}`)) img.remove();
+      });
+    }
   }
 
   private getMessageId(el: HTMLElement, index: number): string {
@@ -135,12 +225,50 @@ export class ChatGPTAdapter implements IAAdapter {
 
   async getMessages(): Promise<Message[]> {
     const elements = this.getMessageElements();
-    await this.waitForImages(elements);
+    const turnRoots = elements.map((el) =>
+      (el.closest('article, [data-testid^="conversation-turn"], [data-turn], [data-turn-key]') as HTMLElement | null) ||
+      this.getContentElement(el)
+    );
+    await this.waitForImages(turnRoots);
     const messages: Message[] = [];
 
     elements.forEach((el, index) => {
       const role = this.getRole(el);
-      const clone = this.getContentElement(el).cloneNode(true) as HTMLElement;
+      const contentEl = this.getContentElement(el);
+      const clone = cloneWithShadowDom(contentEl);
+
+      // Preservar URLs reales de imágenes generadas o responsive (currentSrc) que el clone pierde
+      const originalImages = Array.from(contentEl.querySelectorAll('img'));
+      const clonedImages = Array.from(clone.querySelectorAll('img'));
+      clonedImages.forEach((img, imageIndex) => {
+        const original = originalImages[imageIndex];
+        if (!original) return;
+        const realSrc = original.currentSrc ||
+          original.getAttribute('data-src') ||
+          original.getAttribute('data-lazy-src') ||
+          original.getAttribute('src');
+        if (realSrc) img.setAttribute('src', realSrc);
+      });
+
+      // Capturar gráficos canvas interactivos generados en la web
+      const originalCanvases = Array.from(contentEl.querySelectorAll('canvas'));
+      const clonedCanvases = Array.from(clone.querySelectorAll('canvas'));
+      clonedCanvases.forEach((canvas, canvasIndex) => {
+        const original = originalCanvases[canvasIndex];
+        if (!original) return;
+        try {
+          const dataUrl = original.toDataURL('image/png');
+          if (dataUrl && dataUrl.length > 50) {
+            const img = document.createElement('img');
+            img.setAttribute('src', dataUrl);
+            img.setAttribute('alt', original.getAttribute('aria-label') || 'Canvas Visualization');
+            img.className = 'rendered-canvas';
+            canvas.replaceWith(img);
+          }
+        } catch {
+          // ignore
+        }
+      });
 
       clone.querySelectorAll(
         `h4[data-conversation-role], .sr-only, .${this.CHECKBOX_CLASS}, ` +
@@ -154,6 +282,8 @@ export class ChatGPTAdapter implements IAAdapter {
         pre.innerHTML = '';
         pre.appendChild(code.cloneNode(true));
       });
+
+      this.pruneUi(clone, role);
 
       const content = sanitizeMessageHtml(clone.innerHTML, role);
       if (!hasMeaningfulContent(content)) return;

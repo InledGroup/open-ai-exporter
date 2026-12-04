@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 /**
  * Adaptador para Google AI Mode (resultados de búsqueda con `udm=50` o `mtid`).
@@ -129,7 +130,7 @@ export class GoogleAIModeAdapter implements IAAdapter {
       Array.from(new Set(containerIds)).forEach((id) => {
         Array.from(root.querySelectorAll('[data-target-container-id]'))
           .filter(el => el.getAttribute('data-target-container-id') === id)
-          .forEach(extra => linked.appendChild(extra.cloneNode(true)));
+          .forEach(extra => linked.appendChild(cloneWithShadowDom(extra)));
       });
 
       const linkedHtml = this.cleanAssistantBlock(linked);
@@ -145,7 +146,7 @@ export class GoogleAIModeAdapter implements IAAdapter {
   }
 
   private cleanAssistantBlock(element: HTMLElement): string {
-    const clone = element.cloneNode(true) as HTMLElement;
+    const clone = cloneWithShadowDom(element);
 
     // Google genera varias imágenes candidatas para la misma respuesta; sólo
     // la imagen real de Lens interesa.

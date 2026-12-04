@@ -80,6 +80,132 @@ export class KimiAdapter implements IAAdapter {
     return messages;
   }
 
+  /**
+   * Kimi firma las URLs de sus CDN con parámetros distintos para la misma
+   * imagen (original, miniatura, expiración...). Para no repetir la misma
+   * imagen tres veces se compara por host + ruta, no por la URL completa.
+   */
+  private canonicalImageKey(url: string): string {
+    try {
+      const parsed = new URL(url, window.location.origin);
+      return `${parsed.hostname.replace(/^www\./i, '')}${parsed.pathname}`;
+    } catch {
+      return url.split(/[?#]/)[0];
+    }
+  }
+
+  /**
+   * Extrae las imágenes que pertenecen a un bloque concreto (adjuntos,
+   * imágenes generadas, etc.). No se recorren los refs de búsqueda: sus
+   * miniaturas no forman parte del mensaje y antes acababan amontonadas al
+   * final. Tampoco se recorre block.text, cuyo Markdown ya se convierte aparte.
+   */
+  private collectBlockImageUrls(block: any, seen: Set<string>): string[] {
+    const candidates: Array<{ url: string; thumbnail: boolean }> = [];
+    const localSeen = new Set<string>();
+    const rootIsImage = /image/i.test(
+      `${block?.type ?? ''} ${block?.mimeType ?? ''} ${block?.fileType ?? ''}`
+    );
+
+    const walk = (value: any, key: string, imageContext: boolean): void => {
+      if (!value || candidates.length >= 20) return;
+
+      if (typeof value === 'string') {
+        const isIcon = /(icon|logo|avatar|favicon|emoji|badge)/i.test(key);
+        const imageKey = /(image|img|thumbnail|thumb|photo|picture|cover|poster|preview|src|url|uri|href)/i.test(key);
+        const looksLikeImage = /^(?:https?:\/\/|data:image\/)/i.test(value) &&
+          (imageContext || imageKey || /\.(?:png|jpe?g|webp|gif|avif|bmp)(?:[?#]|$)/i.test(value));
+
+        if (looksLikeImage && !isIcon) {
+          const canonical = this.canonicalImageKey(value);
+          if (!localSeen.has(canonical) && !seen.has(canonical)) {
+            localSeen.add(canonical);
+            const thumbnail =
+              /(thumbnail|thumb|preview|small|mini|icon)/i.test(key) ||
+              /(?:thumbnail|thumb|preview|small|mini)/i.test(value);
+            candidates.push({ url: value, thumbnail });
+          }
+        }
+        return;
+      }
+
+      if (Array.isArray(value)) {
+        value.forEach((item) => walk(item, key, imageContext));
+        return;
+      }
+
+      if (typeof value === 'object') {
+        Object.entries(value).forEach(([childKey, child]) => {
+          // El texto ya se procesa con markdownImagesToHtml.
+          if (childKey === 'text') return;
+          const childContext = imageContext ||
+            /(image|images|file|files|attachment|attachments|media|photo|picture|thumbnail|source)/i.test(childKey);
+          walk(child, childKey, childContext);
+        });
+      }
+    };
+
+    walk(block, '', rootIsImage);
+
+    // Si el bloque trae la imagen original y su miniatura, sólo se pinta la
+    // original. Si sólo hay miniaturas, se conservan.
+    const originals = candidates.filter((candidate) => !candidate.thumbnail);
+    const chosen = originals.length > 0 ? originals : candidates;
+    return chosen.map((candidate) => candidate.url);
+  }
+
+  private imageTag(url: string, alt = 'Imagen'): string {
+    return `<img src="${url.replace(/"/g, '&quot;')}" alt="${alt.replace(/"/g, '&quot;')}">`;
+  }
+
+  private renderBlock(block: any, refMap: Map<string, any>, renderedImages: Set<string>): string {
+    let html = '';
+
+    if (block?.text && typeof block.text.content === 'string') {
+      const text = this.resolveCitations(block.text.content, refMap);
+      html = this.markdownImagesToHtml(text);
+
+      // Registrar las imágenes que ya vienen en el Markdown para no añadirlas
+      // otra vez desde los metadatos del mismo bloque.
+      for (const match of html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/gi)) {
+        if (match[1]) renderedImages.add(this.canonicalImageKey(match[1]));
+      }
+    }
+
+    const missing = this.collectBlockImageUrls(block, renderedImages)
+      .filter((url) => !renderedImages.has(this.canonicalImageKey(url)));
+
+    if (missing.length > 0) {
+      const images = missing
+        .slice(0, 12)
+        .map((url, index) => this.imageTag(url, `Imagen ${index + 1}`))
+        .join('\n');
+      html = html ? `${html}\n\n${images}` : images;
+      missing.forEach((url) => renderedImages.add(this.canonicalImageKey(url)));
+    }
+
+    return html;
+  }
+
+  private markdownImagesToHtml(text: string): string {
+    if (!text || !text.includes('![')) return text;
+
+    let inFence = false;
+    return text.split('\n').map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+
+      return line.replace(
+        /!\[([^\]]*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"]*")?\)/g,
+        (_match, alt, url) =>
+          this.imageTag(url, String(alt)),
+      );
+    }).join('\n');
+  }
+
   private buildRefMap(blocks: any[], refs: any): Map<string, any> {
     const map = new Map();
     for (const i of refs?.searchChunks ?? []) map.set(String(i.id), i);
@@ -129,18 +255,22 @@ export class KimiAdapter implements IAAdapter {
 
     for (const m of path) {
       const refMap = this.buildRefMap(m.blocks ?? [], m.refs);
-      let contentParts: string[] = [];
+      const contentParts: string[] = [];
+      const renderedImages = new Set<string>();
 
+      // Se respeta el orden de los bloques: cada adjunto/imagen aparece en el
+      // punto del mensaje al que pertenece, no al final.
       for (const block of m.blocks ?? []) {
-        if (block.text && typeof block.text.content === "string") {
-          contentParts.push(this.resolveCitations(block.text.content, refMap));
-        }
+        const rendered = this.renderBlock(block, refMap, renderedImages);
+        if (rendered) contentParts.push(rendered);
       }
+
+      const content = this.normalizeMath(contentParts.join("\n\n").trim());
 
       messages.push({
         id: m.id,
         role: m.role as Role,
-        content: this.normalizeMath(contentParts.join("\n\n").trim()),
+        content,
         timestamp: new Date(m.createTime).getTime(),
       });
     }

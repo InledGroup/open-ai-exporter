@@ -1,6 +1,7 @@
 import { IAAdapter } from '../../../core/domain/IAAdapter';
 import { Message, Role } from '../../../core/domain/entities';
 import { hasMeaningfulContent, sanitizeMessageHtml } from '../../../core/infrastructure/sanitizeHtml';
+import { cloneWithShadowDom } from '../../../core/infrastructure/cloneWithShadowDom';
 
 /**
  * Extractor de DeepSeek basado en el DOM, igual que la extensión de
@@ -45,7 +46,7 @@ export class DeepSeekAdapter implements IAAdapter {
 
     elements.forEach((el, index) => {
       const role = this.getRole(el);
-      const clone = el.cloneNode(true) as HTMLElement;
+      const clone = cloneWithShadowDom(el);
 
       // UI y bloques que no forman parte de la respuesta.
       clone.querySelectorAll(

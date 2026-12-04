@@ -10,7 +10,7 @@
     "48": "aiexporter.png",
     "128": "aiexporter.png"
   },
-  "permissions": ["storage", "activeTab", "scripting"],
+  "permissions": ["storage", "activeTab", "scripting", "clipboardWrite"],
   "browser_specific_settings": {
     "gecko": {
       "id": "aiexporter@inled.es",

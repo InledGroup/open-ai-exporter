@@ -19,7 +19,10 @@ import {
   ExternalLink,
   AlignLeft,
   Globe,
+  ClipboardCopy,
+  Check,
 } from "lucide-preact";
+import { SupportModal } from "../core/presentation/SupportModal";
 
 type ExportType = "md" | "pdf_advanced" | "word" | "word_basic" | "json" | "txt";
 
@@ -39,6 +42,8 @@ export function PopupApp() {
   } | null>(null);
   const [exporting, setExporting] = useState<ExportType | null>(null);
   const [wordMenuOpen, setWordMenuOpen] = useState<"main" | "selection" | null>(null);
+  const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [pageInfo, setPageInfo] = useState<{
     title: string;
     url: string;
@@ -296,10 +301,37 @@ export function PopupApp() {
         );
       }
       setTimeout(() => setExporting(null), 1500);
+      setTimeout(() => setIsSupportModalOpen(true), 600);
     } catch (err) {
       console.error(err);
       setExporting(null);
       alert("Error al exportar");
+    }
+  };
+
+  const handleCopyClipboard = async (format: "md" | "json", onlySelected: boolean) => {
+    if (!data || data.messages.length === 0) return;
+
+    let messagesToExport = data.messages;
+    if (onlySelected && data.selectedIds.length > 0) {
+      messagesToExport = data.messages.filter((m) =>
+        data.selectedIds.includes(m.id),
+      );
+    }
+
+    try {
+      if (format === "md") {
+        await exportService.copyMarkdownToClipboard(messagesToExport, data.title);
+        setCopyFeedback("¡MD copiado al portapapeles!");
+      } else {
+        await exportService.copyJsonToClipboard(messagesToExport);
+        setCopyFeedback("¡JSON copiado al portapapeles!");
+      }
+      setTimeout(() => setCopyFeedback(null), 2000);
+      setTimeout(() => setIsSupportModalOpen(true), 500);
+    } catch (err) {
+      console.error(err);
+      alert("Error al copiar al portapapeles");
     }
   };
 
@@ -467,6 +499,34 @@ export function PopupApp() {
           </button>
         </div>
 
+        <div className="clipboard-actions-bar">
+          <button
+            onClick={() => handleCopyClipboard("md", false)}
+            disabled={!data || data.messages.length === 0}
+            className="btn-clipboard-quick"
+            title="Copiar Markdown al portapapeles"
+          >
+            <ClipboardCopy size={13} />
+            <span>Copiar MD</span>
+          </button>
+          <button
+            onClick={() => handleCopyClipboard("json", false)}
+            disabled={!data || data.messages.length === 0}
+            className="btn-clipboard-quick"
+            title="Copiar JSON al portapapeles"
+          >
+            <ClipboardCopy size={13} />
+            <span>Copiar JSON</span>
+          </button>
+        </div>
+
+        {copyFeedback && (
+          <div className="popup-copy-toast">
+            <Check size={13} />
+            <span>{copyFeedback}</span>
+          </div>
+        )}
+
         {data?.selectionModeEnabled && (
           <div className="selection-section animate-slide-up">
             <div className="selection-controls">
@@ -571,6 +631,11 @@ export function PopupApp() {
         <p>AI Exporter • v1.0</p>
       </footer>
 
+      <SupportModal
+        isOpen={isSupportModalOpen}
+        onClose={() => setIsSupportModalOpen(false)}
+      />
+
       <style>{`
         :root {
           --primary: #3ac200;
@@ -582,6 +647,60 @@ export function PopupApp() {
           --cta-bg: #f0fdf4;
           --cta-border: #dcfce7;
           --cta-text: #166534;
+        }
+
+        .clipboard-actions-bar {
+          display: flex;
+          gap: 8px;
+          margin: 12px 0 6px;
+        }
+
+        .btn-clipboard-quick {
+          flex: 1;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          padding: 8px 10px;
+          background: #f8fafc;
+          border: 1px solid #e2e8f0;
+          border-radius: 8px;
+          font-size: 11.5px;
+          font-weight: 600;
+          color: #334155;
+          cursor: pointer;
+          transition: all 0.15s ease;
+        }
+
+        .btn-clipboard-quick:hover:not(:disabled) {
+          background: #f1f5f9;
+          border-color: #cbd5e1;
+          color: #0f172a;
+        }
+
+        .btn-clipboard-quick:disabled {
+          opacity: 0.5;
+          cursor: not-allowed;
+        }
+
+        .popup-copy-toast {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          padding: 6px 12px;
+          background: #111827;
+          color: #ffffff;
+          border-radius: 6px;
+          font-size: 12px;
+          font-weight: 500;
+          margin-top: 6px;
+          animation: toastFade 0.2s ease-out;
+        }
+
+        @keyframes toastFade {
+          from { opacity: 0; transform: translateY(-4px); }
+          to { opacity: 1; transform: translateY(0); }
         }
 
         .popup-container {

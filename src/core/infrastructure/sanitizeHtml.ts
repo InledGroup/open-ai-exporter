@@ -17,7 +17,6 @@ const DROP_SELECTOR = [
   'noscript',
   'template',
   'button',
-  'svg',
   'iframe',
   'frame',
   'frameset',
@@ -55,10 +54,10 @@ const DROP_SELECTOR = [
 ].join(',');
 
 // Rótulos que algunas webs añaden dentro del propio mensaje del usuario.
-const ROLE_LABEL_RE = /^(has dicho|you said|dijiste|tú dijiste|tu dijiste|has preguntado|you asked|you wrote|escribiste|du hast gesagt|vous avez dit|hai detto|você disse|tu as dit)\s*[:：.,\-–—]?$/i;
+const ROLE_LABEL_RE = /^(has dicho|you said|dijiste|tú dijiste|tu dijiste|has preguntado|you asked|you wrote|escribiste|chatgpt (?:said|dijo)|assistant (?:said|dijo)|el asistente dijo|du hast gesagt|vous avez dit|hai detto|você disse|tu as dit)\s*[:：.,\-–—]?$/i;
 
 // Mismo rótulo al principio de un nodo de texto.
-const LEADING_ROLE_LABEL_RE = /^\s*(?:has dicho|you said|dijiste|tú dijiste|tu dijiste|has preguntado|you asked|you wrote|escribiste|du hast gesagt|vous avez dit|hai detto|você disse|tu as dit)\s*[:：.,\-–—]?\s*/i;
+const LEADING_ROLE_LABEL_RE = /^\s*(?:has dicho|you said|dijiste|tú dijiste|tu dijiste|has preguntado|you asked|you wrote|escribiste|chatgpt (?:said|dijo)|assistant (?:said|dijo)|el asistente dijo|du hast gesagt|vous avez dit|hai detto|você disse|tu as dit)\s*[:：.,\-–—]?\s*/i;
 
 const ALLOWED_ATTRIBUTES = new Set([
   'href',
@@ -68,6 +67,40 @@ const ALLOWED_ATTRIBUTES = new Set([
   'colspan',
   'rowspan',
   'class',
+  'align',
+  'valign',
+  'style',
+  'target',
+  'rel',
+  'open',
+  // Atributos para preservar gráficos interactivos, diagramas y fórmulas SVG
+  'viewbox',
+  'xmlns',
+  'd',
+  'fill',
+  'stroke',
+  'stroke-width',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'points',
+  'x',
+  'y',
+  'cx',
+  'cy',
+  'r',
+  'rx',
+  'ry',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'width',
+  'height',
+  'transform',
+  'opacity',
+  'fill-rule',
+  'clip-rule',
+  'preserveaspectratio',
 ]);
 
 // Contenedores de interfaz que pueden envolver una imagen real (por ejemplo,
@@ -82,6 +115,7 @@ const IMAGE_RESCUE_SELECTOR = [
   '[role="tooltip"]',
   '[role="tablist"]',
   '[role="tab"]',
+  '[role="tabpanel"]',
 ].join(',');
 
 function isAllowedImageSource(src: string): boolean {
@@ -189,6 +223,138 @@ function normalizeMath(root: DocumentFragment): void {
   });
 }
 
+/**
+ * Fallback genérico: cuando un adaptador no entiende un bloque, no se tira su
+ * contenido. Se conserva como HTML estático con una clase propia y el preview
+ * le aplica estilos neutros. Así los componentes nuevos de Gemini/ChatGPT no
+ * desaparecen aunque no tengamos un selector específico para ellos.
+ */
+function hasRichContent(el: Element): boolean {
+  if (el.querySelector('img, table, pre, code, figure, svg, ul, ol')) return true;
+  const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+  return text.length >= 80;
+}
+
+/** Contenido gráfico real; se usa para no confundir una toolbar de copiar
+ * con un componente interactivo. */
+function hasMediaContent(el: Element): boolean {
+  return !!el.querySelector('img, table, pre, code, figure, svg, canvas');
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function replaceWithFallback(el: Element, innerHTML = el.innerHTML): void {
+  const fallback = document.createElement('div');
+  fallback.className = 'export-fallback-block';
+  fallback.innerHTML = innerHTML;
+  el.replaceWith(fallback);
+}
+
+function materializeCanvas(root: DocumentFragment): void {
+  root.querySelectorAll('canvas').forEach((canvas) => {
+    const original = canvas as HTMLCanvasElement;
+    try {
+      const dataUrl = original.toDataURL('image/png');
+      if (dataUrl && dataUrl.length > 50) {
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = original.getAttribute('aria-label') || 'Interactive graphic';
+        img.className = 'rendered-canvas';
+        canvas.replaceWith(img);
+        return;
+      }
+    } catch {
+      // Canvas contaminado por otro origen: se conserva una referencia textual.
+    }
+
+    const label = original.getAttribute('aria-label') ||
+      original.getAttribute('title') || 'Interactive graphic';
+    replaceWithFallback(canvas, `<p>${label}</p>`);
+  });
+}
+
+function preserveMediaFallbacks(root: DocumentFragment): void {
+  root.querySelectorAll('iframe, video, audio').forEach((el) => {
+    const src = el.getAttribute('src') || el.getAttribute('data-src') || '';
+    const title = el.getAttribute('title') || el.getAttribute('aria-label') || '';
+    const poster = el.getAttribute('poster') || '';
+    const label = title || (src ? 'Contenido incrustado' : 'Contenido interactivo');
+    const safeSrc = /^https?:\/\//i.test(src) ? src : '';
+    const safeLabel = escapeHtmlAttr(label);
+    const image = /^https?:\/\//i.test(poster)
+      ? `<img src="${escapeHtmlAttr(poster)}" alt="${safeLabel}">`
+      : '';
+    const link = safeSrc
+      ? `<a href="${escapeHtmlAttr(safeSrc)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`
+      : `<span>${safeLabel}</span>`;
+    replaceWithFallback(el, `${image}<p>${link}</p>`);
+  });
+}
+
+function preserveInteractiveFallbacks(root: DocumentFragment): void {
+  // Un botón suele ser UI (copiar, regenerar...). Sólo se conserva si contiene
+  // un bloque real: imágenes, tablas, gráficos o texto largo de un componente.
+  // No se conservan toolbars/menús de texto: en webs como ChatGPT contienen
+  // las acciones del mensaje ("Copy", "Edit", regenerar...) y acababan dentro
+  // del texto exportado. Sólo se mantiene una toolbar si contiene un gráfico,
+  // una tabla, código o una imagen de un componente interactivo.
+  root.querySelectorAll('button, [role="button"], [role="dialog"], [role="alertdialog"], [role="tabpanel"]')
+    .forEach((el) => {
+      if (el.closest('[hidden], [aria-hidden="true"], .hidden, .invisible, .opacity-0')) return;
+      if (!hasRichContent(el)) return;
+      replaceWithFallback(el);
+    });
+
+  root.querySelectorAll('[role="toolbar"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"]')
+    .forEach((el) => {
+      if (el.closest('[hidden], [aria-hidden="true"], .hidden, .invisible, .opacity-0')) return;
+      if (!hasMediaContent(el)) return;
+      replaceWithFallback(el);
+    });
+
+  // Controles de formularios que forman parte de un componente interactivo.
+  root.querySelectorAll('input, select, textarea').forEach((el) => {
+    const control = el as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+    const type = (control.getAttribute('type') || '').toLowerCase();
+    const label = control.getAttribute('aria-label') ||
+      control.getAttribute('placeholder') || '';
+
+    let text = '';
+    if (type === 'checkbox' || type === 'radio') {
+      text = `${(control as HTMLInputElement).checked ? '☑' : '☐'} ${label}`.trim();
+    } else if (el.tagName === 'SELECT') {
+      const selected = Array.from((el as HTMLSelectElement).selectedOptions)
+        .map((option) => option.textContent?.trim())
+        .filter(Boolean)
+        .join(', ');
+      text = selected || label;
+    } else {
+      text = (control as HTMLInputElement).value || label;
+    }
+
+    if (!text.trim()) {
+      el.remove();
+      return;
+    }
+
+    const span = document.createElement('span');
+    span.className = 'export-fallback-control';
+    span.textContent = text;
+    el.replaceWith(span);
+  });
+
+  root.querySelectorAll('form').forEach((form) => {
+    if (!hasRichContent(form)) return;
+    replaceWithFallback(form);
+  });
+}
+
 function rescueImagesFromUi(root: DocumentFragment): void {
   const rescued = new Set<Element>();
 
@@ -210,21 +376,64 @@ function rescueImagesFromUi(root: DocumentFragment): void {
 
       const holder = img.closest('picture') || img;
       anchor.parentNode.insertBefore(holder.cloneNode(true), anchor);
+
+      // La imagen ya está fuera. Si se deja también dentro del botón/diálogo,
+      // el fallback posterior la vuelve a incluir y aparece duplicada.
+      holder.remove();
     });
+  });
+}
+
+/**
+ * Algunos componentes incluyen la misma imagen en el contenido y en sus
+ * controles (miniatura, visor, botón de ampliar). Tras rescatar las imágenes
+ * de la UI puede quedar más de una copia idéntica en el mismo mensaje.
+ */
+function dedupeImages(root: DocumentFragment): void {
+  const seen = new Set<string>();
+  root.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    if (!src) return;
+    if (seen.has(src)) {
+      img.remove();
+      return;
+    }
+    seen.add(src);
   });
 }
 
 function stripAttributes(root: DocumentFragment): void {
   root.querySelectorAll('*').forEach((el) => {
     Array.from(el.attributes).forEach((attr) => {
-      if (!ALLOWED_ATTRIBUTES.has(attr.name.toLowerCase())) {
+      const name = attr.name.toLowerCase();
+      if (!ALLOWED_ATTRIBUTES.has(name)) {
         el.removeAttribute(attr.name);
+      } else if (name === 'style') {
+        const val = attr.value;
+        if (/javascript\s*:/i.test(val) || /expression\s*\(/i.test(val) || /behavior\s*:/i.test(val)) {
+          el.removeAttribute('style');
+        }
       }
     });
   });
 }
 
 function removeHiddenElements(root: DocumentFragment): void {
+  // Tailwind y otros frameworks ocultan la UI de acciones con clases
+  // (opacity-0, invisible, hidden...) que el preview no carga. Si se clona el
+  // turno, esos botones de "Copiar" aparecen aunque en la web estén ocultos.
+  const hiddenClassNames = new Set([
+    'hidden', 'invisible', 'opacity-0', 'max-h-0', 'h-0', 'w-0',
+    'sr-only', 'visually-hidden', 'screen-reader-text', 'cdk-visually-hidden',
+  ]);
+  root.querySelectorAll('[class]').forEach((el) => {
+    if (!Array.from(el.classList).some((name) => hiddenClassNames.has(name))) return;
+    // No se elimina un contenedor oculto que aún guarda contenido real (por
+    // ejemplo, una imagen o una fórmula que necesita conservarse).
+    if (el.querySelector('img, table, pre, code, figure, svg, .katex, mjx-container, math')) return;
+    el.remove();
+  });
+
   root.querySelectorAll('[aria-hidden="true"]').forEach((el) => {
     if (el.tagName === 'BR') return;
     if (el.querySelector('img, code, pre')) return;
@@ -246,7 +455,12 @@ function removeHiddenElements(root: DocumentFragment): void {
 
   root.querySelectorAll('*').forEach((el) => {
     const element = el as HTMLElement;
-    if (element.style && (element.style.display === 'none' || element.style.visibility === 'hidden')) {
+    if (!element.style) return;
+    if (
+      element.style.display === 'none' ||
+      element.style.visibility === 'hidden' ||
+      element.style.opacity === '0'
+    ) {
       element.remove();
     }
   });
@@ -280,6 +494,41 @@ function unwrapCustomElements(root: DocumentFragment): void {
   });
 }
 
+function normalizeTables(root: DocumentFragment): void {
+  root.querySelectorAll('table').forEach((table) => {
+    // Si la tabla no tiene ninguna etiqueta <th> pero sí tiene filas,
+    // convertimos las <td> de la primera fila en <th> para que los exportadores
+    // (markdown, word, pdf) la reconozcan como encabezado de tabla.
+    const ths = table.querySelectorAll('th');
+    const firstRow = table.querySelector('tr');
+    if (ths.length === 0 && firstRow) {
+      firstRow.querySelectorAll('td').forEach((td) => {
+        const th = document.createElement('th');
+        Array.from(td.attributes).forEach((attr) => th.setAttribute(attr.name, attr.value));
+        th.innerHTML = td.innerHTML;
+        td.replaceWith(th);
+      });
+    }
+
+    // Preservar la alineación de columnas (style text-align o clases) en el atributo align
+    table.querySelectorAll('th, td').forEach((cell) => {
+      const htmlCell = cell as HTMLElement;
+      if (!htmlCell.getAttribute('align')) {
+        const textAlign = htmlCell.style?.textAlign;
+        if (textAlign === 'center' || textAlign === 'right' || textAlign === 'left') {
+          htmlCell.setAttribute('align', textAlign);
+        } else if (htmlCell.classList.contains('text-center') || htmlCell.classList.contains('text-align-center')) {
+          htmlCell.setAttribute('align', 'center');
+        } else if (htmlCell.classList.contains('text-right') || htmlCell.classList.contains('text-align-right')) {
+          htmlCell.setAttribute('align', 'right');
+        } else if (htmlCell.classList.contains('text-left') || htmlCell.classList.contains('text-align-left')) {
+          htmlCell.setAttribute('align', 'left');
+        }
+      }
+    });
+  });
+}
+
 export function sanitizeMessageHtml(html: string, role?: Role): string {
   if (!html) return '';
 
@@ -288,13 +537,18 @@ export function sanitizeMessageHtml(html: string, role?: Role): string {
   const root = template.content;
 
   normalizeMath(root);
+  materializeCanvas(root);
   rescueImagesFromUi(root);
+  preserveMediaFallbacks(root);
+  preserveInteractiveFallbacks(root);
   root.querySelectorAll(DROP_SELECTOR).forEach((el) => el.remove());
   removeHiddenElements(root);
   unwrapCustomElements(root);
   removeRoleLabels(root, role);
 
   root.querySelectorAll('img').forEach((img) => normalizeImage(img as HTMLImageElement));
+  dedupeImages(root);
+  normalizeTables(root);
 
   stripAttributes(root);
 

@@ -1,5 +1,7 @@
 import browser from 'webextension-polyfill';
 import TurndownService from 'turndown';
+// @ts-ignore
+import { tables } from 'turndown-plugin-gfm';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import html2pdf from 'html2pdf.js';
@@ -24,19 +26,49 @@ export type WordStyle = 'formatted' | 'basic';
 type DocxImageType = 'png' | 'jpg' | 'gif' | 'bmp' | 'svg';
 
 export class ExportService {
-  private turndown = new TurndownService({
-    headingStyle: 'atx',
-    codeBlockStyle: 'fenced'
-  });
+  private turndown: TurndownService;
+
+  constructor() {
+    this.turndown = new TurndownService({
+      headingStyle: 'atx',
+      codeBlockStyle: 'fenced'
+    });
+    this.turndown.use(tables);
+
+    // Limpia saltos de línea internos y escapa barras verticales en celdas de tabla
+    this.turndown.addRule('tableCell', {
+      filter: ['th', 'td'],
+      replacement: (content: string, node: any) => {
+        const cleanContent = content.replace(/\r?\n+/g, ' <br> ').replace(/\|/g, '\\|').trim();
+        const index = Array.prototype.indexOf.call(node.parentNode?.childNodes || [], node);
+        const prefix = index === 0 ? '| ' : ' ';
+        return prefix + cleanContent + ' |';
+      }
+    });
+  }
 
   toMarkdown(messages: Message[], title: string): string {
     let md = `# ${title}\n\n`;
     messages.forEach(msg => {
       const roleName = msg.role === 'user' ? '**You**' : '**AI Assistant**';
-      const contentMd = this.turndown.turndown(msg.content);
+      const preparedContent = this.prepareHtmlForMarkdown(msg.content);
+      const contentMd = this.turndown.turndown(preparedContent);
       md += `### ${roleName}\n\n${contentMd}\n\n---\n\n`;
     });
     return md;
+  }
+
+  private prepareHtmlForMarkdown(html: string): string {
+    // Si la tabla no tiene <th>, convierte los <td> de la primera fila en <th>
+    // para asegurar que Turndown genere una tabla GFM completa con separador
+    return html.replace(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi, (match) => {
+      if (!/<th\b/i.test(match)) {
+        return match.replace(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/i, (firstRow) => {
+          return firstRow.replace(/<td\b([^>]*)>/gi, '<th$1>').replace(/<\/td>/gi, '</th>');
+        });
+      }
+      return match;
+    });
   }
 
   toText(messages: Message[], title: string): string {
@@ -52,6 +84,55 @@ export class ExportService {
 
   toJSON(messages: Message[]): string {
     return JSON.stringify(messages, null, 2);
+  }
+
+  async copyMarkdownToClipboard(messages: Message[], title: string): Promise<boolean> {
+    try {
+      const md = this.toMarkdown(messages, title);
+      await navigator.clipboard.writeText(md);
+      return true;
+    } catch (err) {
+      console.error('Error copying Markdown to clipboard:', err);
+      return false;
+    }
+  }
+
+  async copyJsonToClipboard(messages: Message[]): Promise<boolean> {
+    try {
+      const json = this.toJSON(messages);
+      await navigator.clipboard.writeText(json);
+      return true;
+    } catch (err) {
+      console.error('Error copying JSON to clipboard:', err);
+      return false;
+    }
+  }
+
+  async copyImageToClipboard(containerId: string): Promise<boolean> {
+    const element = document.getElementById(containerId);
+    if (!element) return false;
+
+    try {
+      const canvas = await html2canvas(element, {
+        scale: 2,
+        useCORS: true,
+        logging: false,
+        backgroundColor: '#ffffff',
+      });
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+
+      if (!blob) return false;
+
+      const clipboardItem = new (window as any).ClipboardItem({ 'image/png': blob });
+      await (navigator.clipboard as any).write([clipboardItem]);
+      return true;
+    } catch (err) {
+      console.error('Error copying image to clipboard:', err);
+      return false;
+    }
   }
 
   async toWord(messages: Message[], title: string, style: WordStyle = 'formatted'): Promise<Blob> {
@@ -134,12 +215,12 @@ export class ExportService {
   }
 
   /**
-   * Convierte el HTML de un mensaje en párrafos de Word.
+   * Convierte el HTML de un mensaje en párrafos y tablas de Word.
    * Las imágenes se descargan y se incrustan; si no se pueden descargar se
    * conserva su texto alternativo para no perder la referencia.
    */
-  private async buildContentParagraphs(html: string): Promise<Paragraph[]> {
-    const contentParagraphs: Paragraph[] = [];
+  private async buildContentParagraphs(html: string): Promise<(Paragraph | Table)[]> {
+    const contentParagraphs: (Paragraph | Table)[] = [];
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
 
@@ -196,17 +277,30 @@ export class ExportService {
           continue;
         }
 
+        if (el.tagName === 'TABLE') {
+          if (results.length > 0) {
+            contentParagraphs.push(new Paragraph({ children: results, spacing: { after: 120 } }));
+            results = [];
+          }
+          const docxTable = await this.buildDocxTable(el, processNodes);
+          if (docxTable) {
+            contentParagraphs.push(docxTable);
+            contentParagraphs.push(new Paragraph({ text: '', spacing: { after: 120 } }));
+          }
+          continue;
+        }
+
         const newStyles = { ...styles };
 
         if (['B', 'STRONG'].includes(el.tagName)) newStyles.bold = true;
-        if (['I', 'EM'].includes(el.tagName)) newStyles.italics = true;
+        if (['I', 'EM', 'FIGCAPTION'].includes(el.tagName)) newStyles.italics = true;
         if (['CODE'].includes(el.tagName)) {
           newStyles.font = 'Courier New';
           newStyles.shading = { fill: 'F3F4F6' };
           newStyles.size = 22;
         }
 
-        if (['P', 'DIV', 'SECTION', 'ARTICLE', 'BLOCKQUOTE', 'PRE', 'UL', 'OL'].includes(el.tagName)) {
+        if (['P', 'DIV', 'SECTION', 'ARTICLE', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'FIGURE', 'FIGCAPTION'].includes(el.tagName)) {
           // If there are current pending inline results, wrap them
           if (results.length > 0) {
             contentParagraphs.push(new Paragraph({ children: results, spacing: { after: 120 } }));
@@ -242,6 +336,7 @@ export class ExportService {
               contentParagraphs.push(new Paragraph({
                 children: innerInline,
                 spacing: { after: 120 },
+                alignment: el.tagName === 'FIGCAPTION' ? AlignmentType.CENTER : undefined,
                 indent: el.tagName === 'BLOCKQUOTE' ? { left: 400 } : undefined,
                 border: el.tagName === 'BLOCKQUOTE' ? {
                   left: { style: BorderStyle.SINGLE, size: 20, color: 'D1D5DB', space: 10 }
@@ -269,6 +364,69 @@ export class ExportService {
     }
 
     return contentParagraphs;
+  }
+
+  private async buildDocxTable(
+    tableEl: HTMLElement,
+    processNodes: (nodes: ArrayLike<ChildNode>, styles?: any) => Promise<any[]>
+  ): Promise<Table | null> {
+    const trEls = Array.from(tableEl.querySelectorAll('tr'));
+    if (trEls.length === 0) return null;
+
+    const rows: TableRow[] = [];
+
+    for (let rowIndex = 0; rowIndex < trEls.length; rowIndex++) {
+      const tr = trEls[rowIndex];
+      const cellEls = Array.from(tr.children).filter(
+        child => child.tagName === 'TH' || child.tagName === 'TD'
+      ) as HTMLElement[];
+
+      if (cellEls.length === 0) continue;
+
+      const cells: TableCell[] = [];
+
+      for (const cellEl of cellEls) {
+        const isHeader = cellEl.tagName === 'TH' || tr.closest('thead') !== null;
+        const alignAttr = (cellEl.getAttribute('align') || '').toLowerCase();
+        let alignment: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT;
+        if (alignAttr === 'center') alignment = AlignmentType.CENTER;
+        else if (alignAttr === 'right') alignment = AlignmentType.RIGHT;
+
+        const cellChildren = await processNodes(cellEl.childNodes, isHeader ? { bold: true } : {});
+        const cellParagraphs: Paragraph[] = [
+          new Paragraph({
+            children: cellChildren.length > 0 ? cellChildren : [new TextRun({ text: '' })],
+            alignment,
+            spacing: { before: 60, after: 60 },
+          })
+        ];
+
+        cells.push(
+          new TableCell({
+            children: cellParagraphs,
+            shading: {
+              fill: isHeader ? 'F1F5F9' : (rowIndex % 2 === 1 ? 'F9FAFB' : 'FFFFFF'),
+            },
+            borders: {
+              top: { style: BorderStyle.SINGLE, size: 1, color: 'D1D5DB' },
+              bottom: { style: BorderStyle.SINGLE, size: 1, color: isHeader ? '94A3B8' : 'D1D5DB' },
+              left: { style: BorderStyle.SINGLE, size: 1, color: 'D1D5DB' },
+              right: { style: BorderStyle.SINGLE, size: 1, color: 'D1D5DB' },
+            },
+            margins: { top: 120, bottom: 120, left: 160, right: 160 },
+          })
+        );
+      }
+
+      rows.push(new TableRow({ children: cells }));
+    }
+
+    if (rows.length === 0) return null;
+
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows,
+    });
   }
 
   private async createImageRun(src: string): Promise<ImageRun | null> {
