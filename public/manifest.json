@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Exporter",
-  "version": "1.1",
+  "version": "1.1.0",
   "author": "Inled Group <hi@inled.es>",
   "homepage_url": "https://github.com/InledGroup/open-ai-exporter",
   "description": "Export chats from ChatGPT, Claude, Gemini, NotebookLM, Google AI Mode, Perplexity, Kimi and DeepSeek to PDF, MD, TXT, JSON and WORD.",
